@@ -66,6 +66,7 @@ itwin_non_core_packages = [
     "eslint-plugin",
     "measure-tools-react",
     "mobile-sdk-core",
+    "mobile-sdk-messaging",
     "mobile-ui-react",
 ]
 appui_packages = [
@@ -215,8 +216,7 @@ def modify_package_json(args, dir):
     if os.path.exists(filename):
         print("Processing: " + filename)
         tuples = get_itwin_non_core_tuples()
-        # IMPORTANT: The @itwin/mobile-sdk-core and @itwin/mobile-ui-react replacements must
-        # come last.
+        # IMPORTANT: Mobile SDK package replacements must come last.
         tuples.extend(
             [
                 ('("version": )"[.0-9a-z-]+', '\\1"' + args.new_mobile),
@@ -226,6 +226,7 @@ def modify_package_json(args, dir):
                 True
             ) + [
                 ('("@itwin/mobile-sdk-core"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
+                ('("@itwin/mobile-sdk-messaging"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
                 ('("@itwin/mobile-ui-react"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
             ]
         )
@@ -344,9 +345,18 @@ def modify_sample_build_gradle(args, filename):
     ) != 1:
         raise Exception("Wrong number of replacements")
 
+def sdk_core_package_dirs():
+    dirs = [os.path.join(sdk_dirs.sdk_core, package) for package in ('mobile-sdk-core', 'mobile-sdk-messaging')]
+    for package_dir in dirs:
+        filename = os.path.join(package_dir, 'package.json')
+        if not os.path.isfile(filename):
+            raise FileNotFoundError("Cannot find " + filename)
+    return dirs
+
 def change_command(args):
     if not args.force:
         ensure_no_dirs_have_diffs()
+    core_package_dirs = sdk_core_package_dirs()
     if not hasattr(args, 'current_mobile') or not args.current_mobile:
         args.current_mobile = get_last_release()
     modify_package_swift(args, os.path.join(sdk_dirs.sdk_ios, 'Package.swift'))
@@ -356,19 +366,20 @@ def change_command(args):
     modify_readme_md(args, sdk_dirs.sdk_android)
     modify_build_gradle(args, os.path.join(sdk_dirs.sdk_android, 'mobile-sdk', 'build.gradle'))
     # modify_android_yml(args, os.path.join(sdk_dirs.sdk_android, '.github', 'workflows', 'android.yml'))
-    modify_package_json(args, sdk_dirs.sdk_core)
+    for package_dir in core_package_dirs:
+        modify_package_json(args, package_dir)
 
 def bump_command(args):
     if not args.force:
         ensure_no_dirs_have_diffs()
     get_versions(args)
     change_command(args)
-    npm_install_dir(sdk_dirs.sdk_core)
+    pnpm_install_dir(sdk_dirs.sdk_core)
 
 def changeitwin_command(args):
     args.skip_commit_id = True
     change_command(args)
-    npm_install_dir(sdk_dirs.sdk_core)
+    pnpm_install_dir(sdk_dirs.sdk_core)
     changeui_command(args)
     npm_install_dir(sdk_dirs.ui_react)
     changesamples_command(args)
@@ -398,6 +409,18 @@ def npm_build_dir(dir, relativeDeps = False):
 def npm_install_dir(dir):
     print('Performing npm install in dir: ' + dir)
     subprocess.check_output(['npm', 'install', '--force'], cwd=dir, text=True)
+
+def pnpm_install_dir(dir):
+    print('Performing pnpm install --no-frozen-lockfile in dir: ' + dir)
+    subprocess.check_output(['pnpm', 'install', '--no-frozen-lockfile'], cwd=dir, text=True)
+
+def pnpm_build_dir(dir):
+    print('Performing pnpm run build in dir: ' + dir)
+    subprocess.check_output(['pnpm', 'run', 'build'], cwd=dir, text=True)
+
+def pnpm_lint_dir(dir):
+    print('Performing pnpm run lint in dir: ' + dir)
+    subprocess.check_output(['pnpm', 'run', 'lint'], cwd=dir, text=True)
 
 def bumpui_command(args):
     get_versions(args)
@@ -541,7 +564,7 @@ def push_command(args, dir, current = False):
 
 def push1_command(args):
     # Make sure mobile-sdk-core lint passes before pushing any changes.
-    lint_dir(sdk_dirs.sdk_core)
+    pnpm_lint_dir(sdk_dirs.sdk_core)
     push_command(args, sdk_dirs.sdk_ios)
     push_command(args, sdk_dirs.sdk_android)
     push_command(args, sdk_dirs.sdk_core)
@@ -605,11 +628,11 @@ def test_command(args):
     change_command(args)
     changeui_command(args)
     changesamples_command(args)
-    npm_install_dir(sdk_dirs.sdk_core)
+    pnpm_install_dir(sdk_dirs.sdk_core)
     npm_install_dir(sdk_dirs.ui_react)
     npm_install_dir(os.path.join(sdk_dirs.samples, react_app_subdir))
     npm_install_dir(os.path.join(sdk_dirs.samples, token_server_subdir))
-    npm_build_dir(sdk_dirs.sdk_core)
+    pnpm_build_dir(sdk_dirs.sdk_core)
     npm_build_dir(sdk_dirs.ui_react, True)
     npm_build_dir(os.path.join(sdk_dirs.samples, react_app_subdir), True)
     npm_build_dir(os.path.join(sdk_dirs.samples, token_server_subdir))

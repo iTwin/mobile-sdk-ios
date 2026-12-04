@@ -211,15 +211,6 @@ def get_itwin_non_core_tuples():
     result.extend(get_packages_tuples(presentation_packages, '5', 'presentation'))
     return result
 
-def has_catalog_dependencies(filename):
-    with open(filename) as file:
-        package = json.load(file)
-    return any(
-        version.startswith('catalog:')
-        for section in ('dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies')
-        for version in package.get(section, {}).values()
-    )
-
 def modify_package_json(args, dir):
     filename = os.path.join(dir, 'package.json')
     if os.path.exists(filename):
@@ -239,23 +230,8 @@ def modify_package_json(args, dir):
                 ('("@itwin/mobile-ui-react"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
             ]
         )
-        min_replacements = 1 if has_catalog_dependencies(filename) else 2
-        if replace_all(filename, tuples) < min_replacements:
+        if replace_all(filename, tuples) < 2:
             raise Exception("Not enough replacements")
-
-def modify_pnpm_workspace(args):
-    filename = os.path.join(sdk_dirs.sdk_core, 'pnpm-workspace.yaml')
-    with open(filename) as file:
-        contents = file.read()
-    if not re.search(r'^catalogs?:', contents, re.MULTILINE):
-        return
-    print("Processing: " + filename)
-    if replace_all(filename, itwin_base_version_search_tuples(
-        r"""(['"]""" + itwin_scope + r"""/[0-9a-z-]+['"]:\s*['"]?){0}[.0-9a-z-]+""",
-        r'\g<1>' + args.new_itwin,
-        True
-    )) == 0:
-        raise Exception("No iTwin catalog versions replaced in " + filename)
 
 def modify_readme_md(args, dir):
     filename = os.path.join(dir, 'README.md')
@@ -392,7 +368,6 @@ def change_command(args):
     # modify_android_yml(args, os.path.join(sdk_dirs.sdk_android, '.github', 'workflows', 'android.yml'))
     for package_dir in core_package_dirs:
         modify_package_json(args, package_dir)
-    modify_pnpm_workspace(args)
 
 def bump_command(args):
     if not args.force:

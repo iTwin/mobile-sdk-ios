@@ -211,27 +211,81 @@ def get_itwin_non_core_tuples():
     result.extend(get_packages_tuples(presentation_packages, '5', 'presentation'))
     return result
 
+def set_package_version(manifest_path, version):
+    return replace_all(manifest_path, [
+        ('("version": )"[.0-9a-z-]+', '\\1"' + version),
+    ])
+
+def set_itwin_versions(manifest_path, version):
+    replacements = get_itwin_non_core_tuples()
+    replacements.extend(
+        itwin_base_version_search_tuples(
+            '("' + itwin_scope + '/[0-9a-z-]+"): "{0}[.0-9a-z-]+',
+            '\\1: "' + version,
+            True
+        )
+    )
+    return replace_all(manifest_path, replacements)
+
+def set_mobile_versions(manifest_path, version):
+    return set_dependency_versions(manifest_path, version, [
+        "@itwin/mobile-sdk-core",
+        "@itwin/mobile-sdk-messaging",
+        "@itwin/mobile-ui-react",
+    ])
+
+def set_dependency_versions(manifest_path, version, dependency_names):
+    return replace_all(manifest_path, [(f'("{dependency_name}"): "[0-9][.0-9a-z-]+', f'\\1: "{version}') for dependency_name in dependency_names])
+
 def modify_package_json(args, dir):
     filename = os.path.join(dir, 'package.json')
     if os.path.exists(filename):
         print("Processing: " + filename)
-        tuples = get_itwin_non_core_tuples()
         # IMPORTANT: Mobile SDK package replacements must come last.
-        tuples.extend(
-            [
-                ('("version": )"[.0-9a-z-]+', '\\1"' + args.new_mobile),
-            ] + itwin_base_version_search_tuples(
-                '("' + itwin_scope + '/[0-9a-z-]+"): "{0}[.0-9a-z-]+',
-                '\\1: "' + args.new_itwin,
-                True
-            ) + [
-                ('("@itwin/mobile-sdk-core"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
-                ('("@itwin/mobile-sdk-messaging"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
-                ('("@itwin/mobile-ui-react"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
-            ]
-        )
-        if replace_all(filename, tuples) < 2:
+        num_replacements = sum([
+            set_package_version(filename, args.new_mobile),
+            set_itwin_versions(filename, args.new_itwin),
+            set_mobile_versions(filename, args.current_mobile),
+        ])
+        if num_replacements < 2:
             raise Exception("Not enough replacements")
+
+def set_pnpm_workspace_version(dir, version):
+    subprocess.check_output(
+        [
+            'pnpm', '--recursive', 'version', version,
+            '--no-git-tag-version', '--allow-same-version',
+        ],
+        cwd=dir,
+        text=True,
+    )
+
+def get_pnpm_workspace_packages(dir):
+    all_packages = json.loads(subprocess.check_output(
+        ['pnpm', 'list', '--recursive', '--depth', '-1', '--json'],
+        cwd=dir,
+        text=True,
+    ))
+    workspace_root = os.path.realpath(dir)
+    return [
+        package for package in all_packages
+        if os.path.realpath(package["path"]) != workspace_root
+    ]
+
+def modify_pnpm_workspace(args, dir):
+    set_pnpm_workspace_version(dir, args.new_mobile)
+
+    packages = get_pnpm_workspace_packages(dir)
+    package_names = [package["name"] for package in packages]
+    for package in packages:
+        manifest_path = os.path.join(package["path"], 'package.json')
+        if not os.path.exists(manifest_path):
+            continue
+
+        print("Processing: " + manifest_path)
+        set_itwin_versions(manifest_path, args.new_itwin)
+        # Replace non-workspace versions of packages from this workspace
+        set_dependency_versions(manifest_path, args.new_mobile, package_names)
 
 def modify_readme_md(args, dir):
     filename = os.path.join(dir, 'README.md')
@@ -345,18 +399,9 @@ def modify_sample_build_gradle(args, filename):
     ) != 1:
         raise Exception("Wrong number of replacements")
 
-def sdk_core_package_dirs():
-    dirs = [os.path.join(sdk_dirs.sdk_core, package) for package in ('mobile-sdk-core', 'mobile-sdk-messaging')]
-    for package_dir in dirs:
-        filename = os.path.join(package_dir, 'package.json')
-        if not os.path.isfile(filename):
-            raise FileNotFoundError("Cannot find " + filename)
-    return dirs
-
 def change_command(args):
     if not args.force:
         ensure_no_dirs_have_diffs()
-    core_package_dirs = sdk_core_package_dirs()
     if not hasattr(args, 'current_mobile') or not args.current_mobile:
         args.current_mobile = get_last_release()
     modify_package_swift(args, os.path.join(sdk_dirs.sdk_ios, 'Package.swift'))
@@ -366,8 +411,7 @@ def change_command(args):
     modify_readme_md(args, sdk_dirs.sdk_android)
     modify_build_gradle(args, os.path.join(sdk_dirs.sdk_android, 'mobile-sdk', 'build.gradle'))
     # modify_android_yml(args, os.path.join(sdk_dirs.sdk_android, '.github', 'workflows', 'android.yml'))
-    for package_dir in core_package_dirs:
-        modify_package_json(args, package_dir)
+    modify_pnpm_workspace(args, sdk_dirs.sdk_core)
 
 def bump_command(args):
     if not args.force:
@@ -399,7 +443,7 @@ def changeui_command(args):
 def npm_build_dir(dir, relativeDeps = False):
     print('Performing npm run build in dir: ' + dir)
     if relativeDeps:
-        rm_args = ['rm', '-rf', 'node_modules/@itwin/mobile-sdk-core', 'node_modules/@itwin/mobile-ui-react']
+        rm_args = ['rm', '-rf', 'node_modules/@itwin/mobile-sdk-core', 'node_modules/@itwin/mobile-sdk-messaging', 'node_modules/@itwin/mobile-ui-react']
         subprocess.check_output(rm_args, cwd=dir, text=True)
         npx_args = ['npx', 'relative-deps']
         subprocess.check_output(npx_args, cwd=dir, text=True)
@@ -841,7 +885,7 @@ if __name__ == '__main__':
             Order of operations
             -------------------
             1. newVersion.py stage1
-            2. Wait for @itwin/mobile-sdk-core to be npm published
+            2. Wait for @itwin/mobile-sdk-messaging and @itwin/mobile-sdk-core to be npm published
             3. newVersion.py stage2
             4. Wait for @itwin/mobile-ui-react to be npm published
             5. newVersion.py stage3

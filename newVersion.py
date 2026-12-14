@@ -66,6 +66,7 @@ itwin_non_core_packages = [
     "eslint-plugin",
     "measure-tools-react",
     "mobile-sdk-core",
+    "mobile-sdk-messaging",
     "mobile-ui-react",
 ]
 appui_packages = [
@@ -210,27 +211,81 @@ def get_itwin_non_core_tuples():
     result.extend(get_packages_tuples(presentation_packages, '5', 'presentation'))
     return result
 
+def set_package_version(manifest_path, version):
+    return replace_all(manifest_path, [
+        ('("version": )"[.0-9a-z-]+', '\\1"' + version),
+    ])
+
+def set_itwin_versions(manifest_path, version):
+    replacements = get_itwin_non_core_tuples()
+    replacements.extend(
+        itwin_base_version_search_tuples(
+            '("' + itwin_scope + '/[0-9a-z-]+"): "{0}[.0-9a-z-]+',
+            '\\1: "' + version,
+            True
+        )
+    )
+    return replace_all(manifest_path, replacements)
+
+def set_mobile_versions(manifest_path, version):
+    return set_dependency_versions(manifest_path, version, [
+        "@itwin/mobile-sdk-core",
+        "@itwin/mobile-sdk-messaging",
+        "@itwin/mobile-ui-react",
+    ])
+
+def set_dependency_versions(manifest_path, version, dependency_names):
+    return replace_all(manifest_path, [(f'("{dependency_name}"): "[0-9][.0-9a-z-]+', f'\\1: "{version}') for dependency_name in dependency_names])
+
 def modify_package_json(args, dir):
     filename = os.path.join(dir, 'package.json')
     if os.path.exists(filename):
         print("Processing: " + filename)
-        tuples = get_itwin_non_core_tuples()
-        # IMPORTANT: The @itwin/mobile-sdk-core and @itwin/mobile-ui-react replacements must
-        # come last.
-        tuples.extend(
-            [
-                ('("version": )"[.0-9a-z-]+', '\\1"' + args.new_mobile),
-            ] + itwin_base_version_search_tuples(
-                '("' + itwin_scope + '/[0-9a-z-]+"): "{0}[.0-9a-z-]+',
-                '\\1: "' + args.new_itwin,
-                True
-            ) + [
-                ('("@itwin/mobile-sdk-core"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
-                ('("@itwin/mobile-ui-react"): "[0-9][.0-9a-z-]+', '\\1: "' + args.current_mobile),
-            ]
-        )
-        if replace_all(filename, tuples) < 2:
+        # IMPORTANT: Mobile SDK package replacements must come last.
+        num_replacements = sum([
+            set_package_version(filename, args.new_mobile),
+            set_itwin_versions(filename, args.new_itwin),
+            set_mobile_versions(filename, args.current_mobile),
+        ])
+        if num_replacements < 2:
             raise Exception("Not enough replacements")
+
+def set_pnpm_workspace_version(dir, version):
+    subprocess.check_output(
+        [
+            'pnpm', '--recursive', 'version', version,
+            '--no-git-tag-version', '--allow-same-version',
+        ],
+        cwd=dir,
+        text=True,
+    )
+
+def get_pnpm_workspace_packages(dir):
+    all_packages = json.loads(subprocess.check_output(
+        ['pnpm', 'list', '--recursive', '--depth', '-1', '--json'],
+        cwd=dir,
+        text=True,
+    ))
+    workspace_root = os.path.realpath(dir)
+    return [
+        package for package in all_packages
+        if os.path.realpath(package["path"]) != workspace_root
+    ]
+
+def modify_pnpm_workspace(args, dir):
+    set_pnpm_workspace_version(dir, args.new_mobile)
+
+    packages = get_pnpm_workspace_packages(dir)
+    package_names = [package["name"] for package in packages]
+    for package in packages:
+        manifest_path = os.path.join(package["path"], 'package.json')
+        if not os.path.exists(manifest_path):
+            continue
+
+        print("Processing: " + manifest_path)
+        set_itwin_versions(manifest_path, args.new_itwin)
+        # Replace non-workspace versions of packages from this workspace
+        set_dependency_versions(manifest_path, args.new_mobile, package_names)
 
 def modify_readme_md(args, dir):
     filename = os.path.join(dir, 'README.md')
@@ -356,19 +411,19 @@ def change_command(args):
     modify_readme_md(args, sdk_dirs.sdk_android)
     modify_build_gradle(args, os.path.join(sdk_dirs.sdk_android, 'mobile-sdk', 'build.gradle'))
     # modify_android_yml(args, os.path.join(sdk_dirs.sdk_android, '.github', 'workflows', 'android.yml'))
-    modify_package_json(args, sdk_dirs.sdk_core)
+    modify_pnpm_workspace(args, sdk_dirs.sdk_core)
 
 def bump_command(args):
     if not args.force:
         ensure_no_dirs_have_diffs()
     get_versions(args)
     change_command(args)
-    npm_install_dir(sdk_dirs.sdk_core)
+    pnpm_install_dir(sdk_dirs.sdk_core)
 
 def changeitwin_command(args):
     args.skip_commit_id = True
     change_command(args)
-    npm_install_dir(sdk_dirs.sdk_core)
+    pnpm_install_dir(sdk_dirs.sdk_core)
     changeui_command(args)
     npm_install_dir(sdk_dirs.ui_react)
     changesamples_command(args)
@@ -388,7 +443,7 @@ def changeui_command(args):
 def npm_build_dir(dir, relativeDeps = False):
     print('Performing npm run build in dir: ' + dir)
     if relativeDeps:
-        rm_args = ['rm', '-rf', 'node_modules/@itwin/mobile-sdk-core', 'node_modules/@itwin/mobile-ui-react']
+        rm_args = ['rm', '-rf', 'node_modules/@itwin/mobile-sdk-core', 'node_modules/@itwin/mobile-sdk-messaging', 'node_modules/@itwin/mobile-ui-react']
         subprocess.check_output(rm_args, cwd=dir, text=True)
         npx_args = ['npx', 'relative-deps']
         subprocess.check_output(npx_args, cwd=dir, text=True)
@@ -398,6 +453,18 @@ def npm_build_dir(dir, relativeDeps = False):
 def npm_install_dir(dir):
     print('Performing npm install in dir: ' + dir)
     subprocess.check_output(['npm', 'install', '--force'], cwd=dir, text=True)
+
+def pnpm_install_dir(dir):
+    print('Performing pnpm install --no-frozen-lockfile in dir: ' + dir)
+    subprocess.check_output(['pnpm', 'install', '--no-frozen-lockfile'], cwd=dir, text=True)
+
+def pnpm_build_dir(dir):
+    print('Performing pnpm run build in dir: ' + dir)
+    subprocess.check_output(['pnpm', 'run', 'build'], cwd=dir, text=True)
+
+def pnpm_lint_dir(dir):
+    print('Performing pnpm run lint in dir: ' + dir)
+    subprocess.check_output(['pnpm', 'run', 'lint'], cwd=dir, text=True)
 
 def bumpui_command(args):
     get_versions(args)
@@ -541,7 +608,7 @@ def push_command(args, dir, current = False):
 
 def push1_command(args):
     # Make sure mobile-sdk-core lint passes before pushing any changes.
-    lint_dir(sdk_dirs.sdk_core)
+    pnpm_lint_dir(sdk_dirs.sdk_core)
     push_command(args, sdk_dirs.sdk_ios)
     push_command(args, sdk_dirs.sdk_android)
     push_command(args, sdk_dirs.sdk_core)
@@ -605,11 +672,11 @@ def test_command(args):
     change_command(args)
     changeui_command(args)
     changesamples_command(args)
-    npm_install_dir(sdk_dirs.sdk_core)
+    pnpm_install_dir(sdk_dirs.sdk_core)
     npm_install_dir(sdk_dirs.ui_react)
     npm_install_dir(os.path.join(sdk_dirs.samples, react_app_subdir))
     npm_install_dir(os.path.join(sdk_dirs.samples, token_server_subdir))
-    npm_build_dir(sdk_dirs.sdk_core)
+    pnpm_build_dir(sdk_dirs.sdk_core)
     npm_build_dir(sdk_dirs.ui_react, True)
     npm_build_dir(os.path.join(sdk_dirs.samples, react_app_subdir), True)
     npm_build_dir(os.path.join(sdk_dirs.samples, token_server_subdir))
@@ -818,7 +885,7 @@ if __name__ == '__main__':
             Order of operations
             -------------------
             1. newVersion.py stage1
-            2. Wait for @itwin/mobile-sdk-core to be npm published
+            2. Wait for @itwin/mobile-sdk-messaging and @itwin/mobile-sdk-core to be npm published
             3. newVersion.py stage2
             4. Wait for @itwin/mobile-ui-react to be npm published
             5. newVersion.py stage3
